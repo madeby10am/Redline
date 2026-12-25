@@ -4,7 +4,7 @@ import ServiceManagement
 @main
 struct RedlineApp: App {
     @StateObject private var stats = Stats()
-    @AppStorage("menuBarStyle") private var style = BarStyle.graph
+    @AppStorage("menuBarStyle") private var style = BarStyle.gauges
 
     init() {
         // Open at login by default; after the first launch the panel toggle is in charge.
@@ -19,7 +19,7 @@ struct RedlineApp: App {
         MenuBarExtra {
             PanelView(stats: stats)
         } label: {
-            Image(nsImage: MenuBarIcon.image(style: style, readings: stats.readings, cpuHistory: stats.cpuHistory))
+            Image(nsImage: MenuBarIcon.image(style: style, readings: stats.readings))
         }
         .menuBarExtraStyle(.window)
     }
@@ -33,7 +33,9 @@ final class Stats: ObservableObject {
     @Published private(set) var cpuHistory: [Double] = []
     @Published private(set) var memoryUsed: Double = 0
     @Published private(set) var temperature: Double?
-    @Published private(set) var fans: [Fan] = []
+    private(set) var memoryHistory: [Double] = []
+    private(set) var temperatureHistory: [Double] = []
+    @Published private(set) var fanSpeeds: [Double] = []
 
     let memoryTotal = MemoryReader.total
     private let historyLength = 60
@@ -54,23 +56,29 @@ final class Stats: ObservableObject {
 
     var readings: [Reading] {
         var readings = [
-            Reading(letter: "C", text: percent(cpu), widestText: "100%", fraction: cpu, health: .cpu(cpu)),
-            Reading(letter: "R", text: percent(memoryFraction), widestText: "100%", fraction: memoryFraction,
-                    health: .memory(memoryFraction)),
+            Reading(text: percent(cpu), health: .cpu(cpu), icon: "cpu", history: cpuHistory),
+            Reading(text: percent(memoryFraction), health: .memory(memoryFraction), icon: "memorychip",
+                    history: memoryHistory),
         ]
         if let temperature {
-            readings.append(Reading(letter: "T", text: "\(Int(temperature.rounded()))°", widestText: "100°",
-                                    fraction: temperature / 105, health: .temperature(temperature)))
+            readings.append(Reading(text: "\(Int(temperature.rounded()))°", health: .temperature(temperature),
+                                    icon: "thermometer.medium", history: temperatureHistory))
         }
         return readings
     }
 
     private func refresh() {
         cpu = cpuReader.usage()
-        cpuHistory = Array((cpuHistory + [cpu]).suffix(historyLength))
+        cpuHistory = appending(cpu, to: cpuHistory)
         memoryUsed = MemoryReader.used()
+        memoryHistory = appending(memoryFraction, to: memoryHistory)
         temperature = thermal.cpuTemperature()
-        fans = smc?.fans() ?? []
+        if let temperature { temperatureHistory = appending(temperature / 105, to: temperatureHistory) }
+        fanSpeeds = smc?.fanSpeeds() ?? []
+    }
+
+    private func appending(_ value: Double, to history: [Double]) -> [Double] {
+        Array((history + [value]).suffix(historyLength))
     }
 }
 
@@ -86,102 +94,89 @@ func gigabytes(_ bytes: Double) -> String {
 
 struct PanelView: View {
     @ObservedObject var stats: Stats
-    @AppStorage("menuBarStyle") private var style = BarStyle.graph
+    @AppStorage("menuBarStyle") private var style = BarStyle.gauges
     @State private var launchAtLogin = SMAppService.mainApp.status == .enabled
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Text("Redline").font(.headline)
-
-            MetricRow(icon: "cpu", title: "CPU", value: percent(stats.cpu), fraction: stats.cpu,
-                      health: .cpu(stats.cpu))
-            Sparkline(values: stats.cpuHistory)
-                .frame(height: 36)
-
-            MetricRow(icon: "memorychip", title: "Memory",
-                      value: "\(gigabytes(stats.memoryUsed)) of \(gigabytes(stats.memoryTotal))",
-                      fraction: stats.memoryFraction, health: .memory(stats.memoryFraction))
-
+        VStack(spacing: 8) {
+            MetricCard(title: "CPU", value: percent(stats.cpu), health: .cpu(stats.cpu), history: stats.cpuHistory)
+            MetricCard(title: "Memory", value: percent(stats.memoryFraction),
+                       detail: "\(gigabytes(stats.memoryUsed)) of \(gigabytes(stats.memoryTotal))",
+                       health: .memory(stats.memoryFraction), history: stats.memoryHistory)
             if let temperature = stats.temperature {
-                MetricRow(icon: "thermometer.medium", title: "Chip temperature",
-                          value: "\(Int(temperature.rounded()))°C",
-                          fraction: min(temperature / 105, 1), health: .temperature(temperature))
+                MetricCard(title: "Temperature", value: "\(Int(temperature.rounded()))°",
+                           detail: fanSummary, health: .temperature(temperature), history: stats.temperatureHistory)
             }
 
-            ForEach(stats.fans) { fan in
-                let fraction = fan.maxRPM > 0 ? min(fan.rpm / fan.maxRPM, 1) : 0
-                MetricRow(icon: "fan", title: stats.fans.count > 1 ? "Fan \(fan.id + 1)" : "Fan",
-                          value: fan.rpm < 1 ? "Off (quiet)" : "\(Int(fan.rpm)) RPM",
-                          fraction: fraction, health: .fan(fraction))
-            }
-
-            HStack(spacing: 10) {
-                ForEach(Health.allCases, id: \.self) { level in
-                    HStack(spacing: 4) {
-                        Circle().fill(Color(nsColor: level.color)).frame(width: 7, height: 7)
-                        Text(level.name)
-                    }
-                }
-            }
-            .font(.caption2)
-            .foregroundStyle(.secondary)
-
-            Divider()
-
-            VStack(alignment: .leading, spacing: 6) {
-                Text("Menu bar style").font(.callout)
+            HStack(spacing: 8) {
                 Picker("Menu bar style", selection: $style) {
                     ForEach(BarStyle.allCases) { Text($0.name).tag($0) }
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
-            }
 
-            Toggle("Open at login", isOn: $launchAtLogin)
-                .onChange(of: launchAtLogin) { _, enabled in
-                    do {
-                        if enabled { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() }
-                    } catch {
-                        launchAtLogin = SMAppService.mainApp.status == .enabled
+                Menu {
+                    Toggle("Open at login", isOn: $launchAtLogin)
+                    Button("Activity Monitor") {
+                        NSWorkspace.shared.open(URL(fileURLWithPath: "/System/Applications/Utilities/Activity Monitor.app"))
                     }
+                    Divider()
+                    Button("Quit Redline") { NSApp.terminate(nil) }
+                } label: {
+                    Image(systemName: "ellipsis.circle")
                 }
-
-            HStack {
-                Button("Activity Monitor") {
-                    NSWorkspace.shared.open(URL(fileURLWithPath: "/System/Applications/Utilities/Activity Monitor.app"))
-                }
-                Spacer()
-                Button("Quit") { NSApp.terminate(nil) }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+            }
+            .padding(.top, 4)
+        }
+        .padding(12)
+        .frame(width: 300)
+        .onChange(of: launchAtLogin) { _, enabled in
+            do {
+                if enabled { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() }
+            } catch {
+                launchAtLogin = SMAppService.mainApp.status == .enabled
             }
         }
-        .padding(16)
-        .frame(width: 280)
+    }
+
+    /// Fan speed, or nil on Macs without fans.
+    private var fanSummary: String? {
+        guard let fastest = stats.fanSpeeds.max() else { return nil }
+        return fastest < 1 ? "Fans off" : "Fans \(Int(fastest)) RPM"
     }
 }
 
-struct MetricRow: View {
-    let icon: String
+struct MetricCard: View {
     let title: String
     let value: String
-    let fraction: Double
+    var detail: String?
     let health: Health
+    let history: [Double]
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 5) {
-            HStack {
-                Label(title, systemImage: icon)
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Text(title).font(.callout.weight(.medium))
+                if let detail {
+                    Text(detail).font(.caption).foregroundStyle(.secondary)
+                }
                 Spacer()
-                Text(value).monospacedDigit().foregroundStyle(.secondary)
+                Text(value).font(.system(size: 20, weight: .semibold, design: .rounded)).monospacedDigit()
             }
-            .font(.callout)
-            ProgressView(value: fraction)
-                .tint(Color(nsColor: health.color))
+            Sparkline(values: history, color: Color(nsColor: health.color))
+                .frame(height: 28)
         }
+        .padding(10)
+        .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 10))
     }
 }
 
 struct Sparkline: View {
     let values: [Double]
+    let color: Color
 
     var body: some View {
         GeometryReader { geo in
@@ -189,23 +184,20 @@ struct Sparkline: View {
             let points = values.enumerated().map { i, v in
                 CGPoint(x: CGFloat(i) * step, y: geo.size.height * (1 - CGFloat(min(max(v, 0), 1))))
             }
-            ZStack {
-                RoundedRectangle(cornerRadius: 6).fill(.quaternary.opacity(0.5))
-                if points.count > 1 {
-                    Path { path in
-                        path.move(to: CGPoint(x: points[0].x, y: geo.size.height))
-                        points.forEach { path.addLine(to: $0) }
-                        path.addLine(to: CGPoint(x: points.last!.x, y: geo.size.height))
-                        path.closeSubpath()
-                    }
-                    .fill(Color.accentColor.opacity(0.25))
-                    Path { path in
-                        path.addLines(points)
-                    }
-                    .stroke(Color.accentColor, lineWidth: 1.5)
+            if points.count > 1 {
+                Path { path in
+                    path.move(to: CGPoint(x: points[0].x, y: geo.size.height))
+                    points.forEach { path.addLine(to: $0) }
+                    path.addLine(to: CGPoint(x: points.last!.x, y: geo.size.height))
+                    path.closeSubpath()
                 }
+                .fill(LinearGradient(colors: [color.opacity(0.35), color.opacity(0.05)],
+                                     startPoint: .top, endPoint: .bottom))
+                Path { path in
+                    path.addLines(points)
+                }
+                .stroke(color, style: StrokeStyle(lineWidth: 1.5, lineJoin: .round))
             }
         }
-        .clipShape(RoundedRectangle(cornerRadius: 6))
     }
 }

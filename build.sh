@@ -5,7 +5,7 @@
 set -euo pipefail
 cd "${0:A:h}"
 
-VERSION=1.0
+VERSION=1.1
 APP=build/Redline.app
 rm -rf build dist
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources" dist

@@ -84,12 +84,6 @@ private struct SMCParam {
          0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
 }
 
-struct Fan: Identifiable {
-    let id: Int
-    let rpm: Double
-    let maxRPM: Double
-}
-
 final class SMC {
     private var connection: io_connect_t = 0
 
@@ -102,12 +96,10 @@ final class SMC {
 
     deinit { IOServiceClose(connection) }
 
-    func fans() -> [Fan] {
+    /// Current speed of each fan, in RPM.
+    func fanSpeeds() -> [Double] {
         let count = Int(read("FNum") ?? 0)
-        return (0..<count).compactMap { i in
-            guard let rpm = read("F\(i)Ac") else { return nil }
-            return Fan(id: i, rpm: max(rpm, 0), maxRPM: read("F\(i)Mx") ?? 0)
-        }
+        return (0..<count).compactMap { i in read("F\(i)Ac").map { max($0, 0) } }
     }
 
     func read(_ key: String) -> Double? {
